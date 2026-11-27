@@ -100,10 +100,11 @@ export function buildSchoolSheetTables(db: SchoolDatabase): SheetTablePayload[] 
     },
     {
       title: 'Users',
-      headers: ['user_id', 'username', 'role', 'nama_lengkap', 'no_hp', 'kelas_ampu', 'status_aktif'],
+      headers: ['user_id', 'username', 'password_hash', 'role', 'nama_lengkap', 'no_hp', 'kelas_ampu', 'status_aktif'],
       rows: (db.users || []).map((u) => [
         u.user_id,
         u.username,
+        u.password_hash || '',
         u.role,
         u.nama_lengkap,
         u.no_hp || '',
@@ -629,16 +630,18 @@ export function parsePulledSheetTables(
   }
 
   const currentUsersById = new Map(currentDb.users.map((u) => [u.user_id, u]));
-  const currentUsersByUsername = new Map(currentDb.users.map((u) => [u.username.toLowerCase(), u]));
+  const currentUsersByUsername = new Map(
+    currentDb.users.map((u) => [u.username.trim().replace(/^@+/, '').toLowerCase(), u])
+  );
   const userRows = rowsToObjects(tablesByTitle.Users);
   const parsedUsers: User[] = userRows.map((r) => {
     const uid = toStr(r.user_id);
-    const uname = toStr(r.username).toLowerCase();
+    const uname = toStr(r.username).trim().replace(/^@+/, '').toLowerCase();
     const existing = currentUsersById.get(uid) || currentUsersByUsername.get(uname);
     return {
       user_id: uid,
-      username: toStr(r.username),
-      password_hash: existing?.password_hash || '',
+      username: uname,
+      password_hash: toStr(r.password_hash) || existing?.password_hash || '',
       role: (toStr(r.role) as UserRole) || 'OrangTua',
       nama_lengkap: toStr(r.nama_lengkap),
       no_hp: toStr(r.no_hp),

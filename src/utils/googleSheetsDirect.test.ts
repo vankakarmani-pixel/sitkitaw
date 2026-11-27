@@ -79,9 +79,26 @@ test('parsePulledSheetTables round-trips rows, admin_claimed, password_hash, and
     map[t.title] = [t.headers, ...t.rows];
   }
 
+  const usersTable = tables.find((t) => t.title === 'Users');
+  assert.ok(usersTable);
+  assert.ok(usersTable.headers.includes('password_hash'));
+
   const parsed = parsePulledSheetTables(map, db);
   assert.equal(parsed.siswa.length, db.siswa.length);
   assert.equal(parsed.users[0].password_hash, db.users[0].password_hash);
   assert.equal(parsed.asesmenHasilKarya[0].foto_url, db.asesmenHasilKarya[0].foto_url);
   assert.equal(parsed.pengaturanSekolah.admin_claimed, true);
+
+  // Verify leading @ and uppercase usernames in pulled sheets normalize cleanly
+  const noisyUsersMap: Record<string, unknown[][]> = {
+    ...map,
+    Users: [
+      usersTable.headers,
+      ...usersTable.rows.map((row, idx) =>
+        idx === 0 ? [row[0], `  @GuruA  `, ...row.slice(2)] : row
+      ),
+    ],
+  };
+  const parsedNoisy = parsePulledSheetTables(noisyUsersMap, db);
+  assert.equal(parsedNoisy.users[0].username, 'gurua');
 });

@@ -100,8 +100,24 @@ function verifyPassword(password: string, storedHash: string): boolean {
   return false;
 }
 
+function normalizeUsername(raw: unknown): string {
+  return String(raw || '').trim().replace(/^@+/, '').toLowerCase();
+}
+
+function isUserActive(u: Pick<User, 'status_aktif'>): boolean {
+  return u.status_aktif !== false && String(u.status_aktif).toLowerCase() !== 'false';
+}
+
+function verifyPasswordFlexible(rawPassword: unknown, storedHash: string): boolean {
+  const raw = String(rawPassword ?? '');
+  if (verifyPassword(raw, storedHash)) return true;
+  const noNewlines = raw.replace(/[\r\n]+/g, '');
+  if (noNewlines !== raw && verifyPassword(noNewlines, storedHash)) return true;
+  return false;
+}
+
 function isAdminClaimed(db: SchoolDatabase): boolean {
-  return Boolean(db.pengaturanSekolah.admin_claimed) || db.users.some((u) => u.role === 'Admin' && u.status_aktif);
+  return Boolean(db.pengaturanSekolah.admin_claimed) || db.users.some((u) => u.role === 'Admin' && isUserActive(u));
 }
 
 function issueSignedToken(user: Omit<User, 'password_hash' | 'password'>): string {
@@ -391,6 +407,59 @@ async function triggerAutoSyncToSheets(db: SchoolDatabase): Promise<void> {
   await gasSyncRunning;
 }
 
+let hydratedFromGas = false;
+let gasHydrationPromise: Promise<void> | null = null;
+
+async function ensureDbHydrated(): Promise<void> {
+  if (hydratedFromGas) return;
+  if (!IS_VERCEL || fs.existsSync(DB_FILE)) {
+    hydratedFromGas = true;
+    return;
+  }
+  const gasUrl = readDefaultGasUrl();
+  if (!isAllowedGasUrl(gasUrl)) {
+    hydratedFromGas = true;
+    return;
+  }
+  if (gasHydrationPromise) {
+    await gasHydrationPromise;
+    return;
+  }
+  gasHydrationPromise = (async () => {
+    try {
+      const current = readDb();
+      const syncKey =
+        process.env.GAS_SYNC_KEY?.trim() ||
+        current.pengaturanSekolah.gas_sync_key ||
+        'WASHLIYAH_SYNC_2026';
+      const pulled = await callGasBridge(gasUrl, syncKey, 'pullFullDb');
+      if (pulled.ok && pulled.data && Array.isArray(pulled.data.users)) {
+        const merged: SchoolDatabase = {
+          ...current,
+          ...pulled.data,
+          pengaturanSekolah: {
+            ...current.pengaturanSekolah,
+            ...(pulled.data.pengaturanSekolah || {}),
+            gas_webapp_url: gasUrl,
+            gas_sync_key: syncKey,
+            admin_claimed:
+              isAdminClaimed(current) ||
+              Boolean(pulled.data.pengaturanSekolah?.admin_claimed) ||
+              pulled.data.users.some((u: User) => u.role === 'Admin'),
+          },
+        };
+        writeDb(merged);
+      }
+    } catch {
+      // Fall back to bundled db.json if GAS is unreachable
+    } finally {
+      hydratedFromGas = true;
+      gasHydrationPromise = null;
+    }
+  })();
+  await gasHydrationPromise;
+}
+
 export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
@@ -400,7 +469,8 @@ export function createApiApp(): express.Express {
   });
 
   // Public school identity (never expose sync keys or user hashes)
-  app.get('/api/school-info', (_req, res) => {
+  app.get('/api/school-info', async (_req, res) => {
+    await ensureDbHydrated();
     const db = readDb();
     const { gas_sync_key: _hidden, ...publicCfg } = db.pengaturanSekolah;
     res.json({
@@ -415,7 +485,8 @@ export function createApiApp(): express.Express {
     });
   });
 
-  app.get('/api/sync-status', (req, res) => {
+  app.get('/api/sync-status', async (req, res) => {
+    await ensureDbHydrated();
     const session = getAuthenticatedSession(req);
     if (!session) {
       res.status(401).json({ ok: false, error: 'Silakan masuk terlebih dahulu.' });
@@ -430,15 +501,7 @@ export function createApiApp(): express.Express {
 
   // One-time initial Admin registration (locked permanently after first Admin is registered)
   app.post('/api/setup-admin', async (req, res) => {
-    const db = readDb();
-    if (isAdminClaimed(db)) {
-      res.status(403).json({
-        ok: false,
-        error: 'Akun Admin sekolah sudah terdaftar. Pendaftaran Admin hanya dapat dilakukan satu kali.',
-      });
-      return;
-    }
-
+    await ensureDbHydrated();
     const { username, password, nama_lengkap, no_hp } = (req.body || {}) as {
       username?: string;
       password?: string;
@@ -446,9 +509,9 @@ export function createApiApp(): express.Express {
       no_hp?: string;
     };
 
-    const cleanUser = String(username || '').trim().toLowerCase();
+    const cleanUser = normalizeUsername(username);
     const cleanNama = String(nama_lengkap || '').trim();
-    const cleanPass = String(password || '');
+    const cleanPass = String(password || '').replace(/[\r\n]+/g, '');
 
     if (!/^[a-z0-9._-]{3,32}$/.test(cleanUser)) {
       res.status(400).json({
@@ -465,47 +528,59 @@ export function createApiApp(): express.Express {
       res.status(400).json({ ok: false, error: 'Password minimal 6 karakter.' });
       return;
     }
-    if (db.users.some((u) => u.username.toLowerCase() === cleanUser)) {
-      res.status(409).json({ ok: false, error: 'Username sudah dipakai akun lain, pilih username lain.' });
+
+    const outcome = await enqueueDbMutation(async () => {
+      const db = readDb();
+      if (isAdminClaimed(db)) {
+        return { status: 403 as const, error: 'Akun Admin sekolah sudah terdaftar. Pendaftaran Admin hanya dapat dilakukan satu kali.' };
+      }
+      if (db.users.some((u) => normalizeUsername(u.username) === cleanUser)) {
+        return { status: 409 as const, error: 'Username sudah dipakai akun lain, pilih username lain.' };
+      }
+
+      const adminUser: User = {
+        user_id: `USR-ADM-${Date.now().toString().slice(-5)}`,
+        username: cleanUser,
+        password_hash: hashPasswordScrypt(cleanPass),
+        role: 'Admin',
+        nama_lengkap: cleanNama,
+        no_hp: String(no_hp || '').trim(),
+        kelas_ampu: '',
+        status_aktif: true,
+      };
+
+      db.users = [adminUser, ...db.users.filter((u) => u.role !== 'Admin')];
+      db.pengaturanSekolah = {
+        ...db.pengaturanSekolah,
+        admin_claimed: true,
+      };
+      writeDb(db);
+      await triggerAutoSyncToSheets(db);
+
+      const safeUser: Omit<User, 'password_hash' | 'password'> = {
+        user_id: adminUser.user_id,
+        username: adminUser.username,
+        role: adminUser.role,
+        nama_lengkap: adminUser.nama_lengkap,
+        no_hp: adminUser.no_hp,
+        kelas_ampu: adminUser.kelas_ampu,
+        status_aktif: adminUser.status_aktif,
+      };
+      const token = issueSignedToken(safeUser);
+      return { status: 200 as const, token, safeUser, db };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ ok: false, error: outcome.error });
       return;
     }
 
-    const adminUser: User = {
-      user_id: `USR-ADM-${Date.now().toString().slice(-5)}`,
-      username: cleanUser,
-      password_hash: hashPasswordScrypt(cleanPass),
-      role: 'Admin',
-      nama_lengkap: cleanNama,
-      no_hp: String(no_hp || '').trim(),
-      kelas_ampu: '',
-      status_aktif: true,
-    };
-
-    db.users = [adminUser, ...db.users.filter((u) => u.role !== 'Admin')];
-    db.pengaturanSekolah = {
-      ...db.pengaturanSekolah,
-      admin_claimed: true,
-    };
-    writeDb(db);
-    void triggerAutoSyncToSheets(db);
-
-    const safeUser: Omit<User, 'password_hash' | 'password'> = {
-      user_id: adminUser.user_id,
-      username: adminUser.username,
-      role: adminUser.role,
-      nama_lengkap: adminUser.nama_lengkap,
-      no_hp: adminUser.no_hp,
-      kelas_ampu: adminUser.kelas_ampu,
-      status_aktif: adminUser.status_aktif,
-    };
-    const token = issueSignedToken(safeUser);
-
     res.json({
       ok: true,
-      token,
-      user: safeUser,
+      token: outcome.token,
+      user: outcome.safeUser,
       adminClaimed: true,
-      data: sanitizeDbForRole(db, 'Admin'),
+      data: sanitizeDbForRole(outcome.db, 'Admin'),
       dbVersion,
       syncStatus,
     });
@@ -541,9 +616,9 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const cleanUser = String(username || '').trim().toLowerCase();
+    const cleanUser = normalizeUsername(username);
     const cleanNama = String(nama_lengkap || '').trim();
-    const cleanPass = String(password || '');
+    const cleanPass = String(password || '').replace(/[\r\n]+/g, '');
 
     if (!/^[a-z0-9._-]{3,32}$/.test(cleanUser)) {
       res.status(400).json({
@@ -563,7 +638,7 @@ export function createApiApp(): express.Express {
 
     const outcome = await enqueueDbMutation(async () => {
       const db = readDb();
-      if (db.users.some((u) => u.username.toLowerCase() === cleanUser)) {
+      if (db.users.some((u) => normalizeUsername(u.username) === cleanUser)) {
         return { conflict: true as const };
       }
 
@@ -571,7 +646,7 @@ export function createApiApp(): express.Express {
       const cleanKelasAmpu =
         allowedRole === 'Guru' ? String(kelas_ampu || '').trim().slice(0, 60) || 'Kelas A' : '';
       const newUser: User = {
-        user_id: `USR-${Date.now().toString().slice(-6)}`,
+        user_id: `USR-${Date.now().toString().slice(-6)}${Math.floor(Math.random() * 90 + 10)}`,
         username: cleanUser,
         password_hash: hashPasswordScrypt(cleanPass),
         role: allowedRole,
@@ -654,22 +729,58 @@ export function createApiApp(): express.Express {
     });
   });
 
-  app.post('/api/login', (req, res) => {
+  app.post('/api/login', async (req, res) => {
+    await ensureDbHydrated();
     const { username, password } = (req.body || {}) as { username?: string; password?: string };
     if (!username || !password) {
       res.status(400).json({ ok: false, error: 'Username dan password wajib diisi.' });
       return;
     }
     const db = readDb();
-    const cleanUser = String(username).trim().toLowerCase();
-    const user = db.users.find(
-      (u) =>
-        u.username.toLowerCase() === cleanUser &&
-        u.status_aktif &&
-        verifyPassword(String(password), u.password_hash)
+    const claimed = isAdminClaimed(db);
+    const cleanUser = normalizeUsername(username);
+    const matchingByUsername = db.users.filter((u) => normalizeUsername(u.username) === cleanUser);
+
+    if (matchingByUsername.length === 0) {
+      const vercelEphemeralReset =
+        IS_VERCEL && !claimed && !isAllowedGasUrl(readDefaultGasUrl());
+      res.status(401).json({
+        ok: false,
+        adminClaimed: claimed,
+        error: vercelEphemeralReset
+          ? 'Akun belum tersimpan di sesi server Vercel ini. Silakan klik tab "Daftar Admin" atau hubungkan Google Sheets.'
+          : 'Username atau password tidak sesuai.',
+      });
+      return;
+    }
+
+    const user = matchingByUsername.find(
+      (u) => isUserActive(u) && verifyPasswordFlexible(password, u.password_hash)
     );
     if (!user) {
-      res.status(401).json({ ok: false, error: 'Username atau password tidak sesuai.' });
+      const hasActive = matchingByUsername.some((u) => isUserActive(u));
+      if (!hasActive) {
+        res.status(403).json({
+          ok: false,
+          adminClaimed: claimed,
+          error: 'Akun Anda sedang dinonaktifkan oleh Admin sekolah.',
+        });
+        return;
+      }
+      const missingHash = matchingByUsername.some((u) => isUserActive(u) && !u.password_hash);
+      if (missingHash) {
+        res.status(401).json({
+          ok: false,
+          adminClaimed: claimed,
+          error: 'Password akun belum tersinkron. Minta Admin mengatur ulang password di menu Siswa & akun.',
+        });
+        return;
+      }
+      res.status(401).json({
+        ok: false,
+        adminClaimed: claimed,
+        error: 'Username atau password tidak sesuai.',
+      });
       return;
     }
 
@@ -680,7 +791,7 @@ export function createApiApp(): express.Express {
       nama_lengkap: user.nama_lengkap,
       no_hp: user.no_hp,
       kelas_ampu: user.kelas_ampu,
-      status_aktif: user.status_aktif,
+      status_aktif: isUserActive(user),
     };
     const token = issueSignedToken(safeUser);
 
@@ -688,6 +799,7 @@ export function createApiApp(): express.Express {
       ok: true,
       token,
       user: safeUser,
+      adminClaimed: claimed,
       data: sanitizeDbForRole(db, user.role),
       dbVersion,
       syncStatus,
@@ -702,30 +814,38 @@ export function createApiApp(): express.Express {
     res.json({ ok: true });
   });
 
-  app.post('/api/change-password', (req, res) => {
+  app.post('/api/change-password', async (req, res) => {
     const session = getAuthenticatedSession(req);
     if (!session) {
       res.status(401).json({ ok: false, error: 'Silakan masuk terlebih dahulu.' });
       return;
     }
     const { lama, baru } = (req.body || {}) as { lama?: string; baru?: string };
-    if (!lama || !baru || String(baru).length < 6) {
+    const cleanBaru = String(baru || '').replace(/[\r\n]+/g, '');
+    if (!lama || cleanBaru.length < 6) {
       res.status(400).json({ ok: false, error: 'Password baru minimal 6 karakter.' });
       return;
     }
-    const db = readDb();
-    const idx = db.users.findIndex((u) => u.user_id === session.user.user_id);
-    if (idx === -1) {
-      res.status(404).json({ ok: false, error: 'Akun tidak ditemukan.' });
+
+    const outcome = await enqueueDbMutation(async () => {
+      const db = readDb();
+      const idx = db.users.findIndex((u) => u.user_id === session.user.user_id);
+      if (idx === -1) {
+        return { status: 404 as const, error: 'Akun tidak ditemukan.' };
+      }
+      if (!verifyPasswordFlexible(lama, db.users[idx].password_hash)) {
+        return { status: 401 as const, error: 'Password lama tidak sesuai.' };
+      }
+      db.users[idx] = { ...db.users[idx], password_hash: hashPasswordScrypt(cleanBaru) };
+      writeDb(db);
+      await triggerAutoSyncToSheets(db);
+      return { status: 200 as const };
+    });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ ok: false, error: outcome.error });
       return;
     }
-    if (!verifyPassword(String(lama), db.users[idx].password_hash)) {
-      res.status(401).json({ ok: false, error: 'Password lama tidak sesuai.' });
-      return;
-    }
-    db.users[idx] = { ...db.users[idx], password_hash: hashPasswordScrypt(String(baru)) };
-    writeDb(db);
-    void triggerAutoSyncToSheets(db);
 
     const oldAuth = req.headers.authorization;
     if (oldAuth && oldAuth.startsWith('Bearer ')) {
@@ -735,7 +855,8 @@ export function createApiApp(): express.Express {
     res.json({ ok: true, token: newToken });
   });
 
-  app.get('/api/db', (req, res) => {
+  app.get('/api/db', async (req, res) => {
+    await ensureDbHydrated();
     const session = getAuthenticatedSession(req);
     if (!session) {
       res.status(401).json({ ok: false, error: 'Silakan masuk terlebih dahulu.' });
@@ -778,30 +899,35 @@ export function createApiApp(): express.Express {
       if (isAdmin && Array.isArray(incoming.users)) {
         const mappedUsers = incoming.users.map((u) => {
           const existing = currentUserMap.get(u.user_id);
+          const cleanUname = normalizeUsername(u.username) || existing?.username || '';
+          const rawPw = typeof u.password === 'string' ? u.password.replace(/[\r\n]+/g, '') : '';
           if (existing?.role === 'Admin') {
             const { password: _pw, ...rest } = u;
             return {
               ...rest,
+              username: cleanUname,
               role: 'Admin' as const,
               status_aktif: true,
               password_hash:
-                u.password && u.password.trim()
-                  ? hashPasswordScrypt(u.password)
+                rawPw.trim()
+                  ? hashPasswordScrypt(rawPw)
                   : existing.password_hash,
             };
           }
           const safeRole: UserRole = u.role === 'Guru' ? 'Guru' : 'OrangTua';
-          if (u.password && u.password.trim()) {
+          if (rawPw.trim()) {
             const { password: _pw, ...rest } = u;
             return {
               ...rest,
+              username: cleanUname,
               role: safeRole,
-              password_hash: hashPasswordScrypt(u.password),
+              password_hash: hashPasswordScrypt(rawPw),
             };
           }
           const { password: _pw, ...rest } = u;
           return {
             ...rest,
+            username: cleanUname,
             role: safeRole,
             password_hash: u.password_hash || existing?.password_hash || '',
           };
@@ -1076,7 +1202,19 @@ export function createApiApp(): express.Express {
       res.status(400).json({ ok: false, error: result.error || 'Gagal menarik data dari Google Sheets.' });
       return;
     }
-    const pulledUsers: User[] = Array.isArray(result.data.users) ? result.data.users : db.users;
+    const existingById = new Map(db.users.map((u) => [u.user_id, u]));
+    const existingByName = new Map(db.users.map((u) => [normalizeUsername(u.username), u]));
+    const pulledUsers: User[] = Array.isArray(result.data.users)
+      ? result.data.users.map((u: User) => {
+          const uname = normalizeUsername(u.username);
+          const prev = existingById.get(u.user_id) || existingByName.get(uname);
+          return {
+            ...u,
+            username: uname || u.username,
+            password_hash: u.password_hash || prev?.password_hash || '',
+          };
+        })
+      : db.users;
     const currentAdmins = db.users.filter((u) => u.role === 'Admin');
     const mergedUsers = [...pulledUsers];
     for (const adm of currentAdmins) {

@@ -12,6 +12,7 @@ import {
   Download,
   Copy,
   CheckCircle2,
+  KeyRound,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import {
@@ -78,6 +79,10 @@ export const AdminSiswaUsersView: React.FC = () => {
 
   const [confirmDeleteSiswa, setConfirmDeleteSiswa] = useState<Siswa | null>(null);
   const [confirmDeleteUser, setConfirmDeleteUser] = useState<User | null>(null);
+  const [resetPasswordUser, setResetPasswordUser] = useState<User | null>(null);
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [resettingPassword, setResettingPassword] = useState(false);
   const [deletingAction, setDeletingAction] = useState(false);
   const [showDapodikModal, setShowDapodikModal] = useState(false);
 
@@ -130,8 +135,9 @@ export const AdminSiswaUsersView: React.FC = () => {
       return;
     }
 
+    const cleanAutoPass = autoParentPassword.replace(/[\r\n]+/g, '');
     if (parentLinkMode === 'auto') {
-      const cleanUser = autoParentUsername.trim().toLowerCase();
+      const cleanUser = autoParentUsername.trim().replace(/^@+/, '').replace(/\s+/g, '').toLowerCase();
       if (cleanUser) {
         if (!/^[a-z0-9._-]{3,32}$/.test(cleanUser)) {
           addToast(
@@ -145,7 +151,7 @@ export const AdminSiswaUsersView: React.FC = () => {
           return;
         }
       }
-      if (autoParentPassword.length < 6) {
+      if (cleanAutoPass.length < 6) {
         addToast('Password awal akun orang tua minimal 6 karakter.', 'error');
         return;
       }
@@ -165,8 +171,8 @@ export const AdminSiswaUsersView: React.FC = () => {
       autoCreateParent: parentLinkMode === 'auto',
       existingOrtuUserId: ortuUserId,
       parentName: autoParentName,
-      parentUsername: autoParentUsername,
-      parentPassword: autoParentPassword,
+      parentUsername: autoParentUsername.trim().replace(/^@+/, '').replace(/\s+/g, '').toLowerCase(),
+      parentPassword: cleanAutoPass,
       parentNoHp: autoParentNoHp,
     });
 
@@ -292,8 +298,9 @@ export const AdminSiswaUsersView: React.FC = () => {
 
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanUser = username.trim().toLowerCase();
-    if (!cleanUser || !password || !namaLengkap.trim()) {
+    const cleanUser = username.trim().replace(/^@+/, '').replace(/\s+/g, '').toLowerCase();
+    const cleanPass = password.replace(/[\r\n]+/g, '');
+    if (!cleanUser || !cleanPass || !namaLengkap.trim()) {
       addToast('Username, password, dan nama lengkap wajib diisi.', 'error');
       return;
     }
@@ -301,7 +308,7 @@ export const AdminSiswaUsersView: React.FC = () => {
       addToast('Username 3–32 karakter (huruf kecil, angka, titik, garis bawah, atau strip).', 'error');
       return;
     }
-    if (password.length < 6) {
+    if (cleanPass.length < 6) {
       addToast('Password minimal 6 karakter.', 'error');
       return;
     }
@@ -313,7 +320,7 @@ export const AdminSiswaUsersView: React.FC = () => {
     setCreatingUser(true);
     const res = await createUserByAdmin({
       username: cleanUser,
-      password,
+      password: cleanPass,
       nama_lengkap: namaLengkap.trim(),
       role,
       no_hp: noHp.trim(),
@@ -355,6 +362,42 @@ export const AdminSiswaUsersView: React.FC = () => {
     setDeletingAction(false);
     if (res.ok) {
       setConfirmDeleteUser(null);
+    }
+  };
+
+  const handleResetUserPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetPasswordUser) return;
+    const cleanPass = resetNewPassword.replace(/[\r\n]+/g, '');
+    if (cleanPass.length < 6) {
+      addToast('Password baru minimal 6 karakter.', 'error');
+      return;
+    }
+    setResettingPassword(true);
+    const ok = await updateDb(
+      (prev) => ({
+        ...prev,
+        users: prev.users.map((u) =>
+          u.user_id === resetPasswordUser.user_id ? { ...u, password: cleanPass } : u
+        ),
+      }),
+      `Password untuk @${resetPasswordUser.username} berhasil diatur ulang.`
+    );
+    setResettingPassword(false);
+    if (ok) {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(
+            `Username: ${resetPasswordUser.username}\nPassword: ${cleanPass}`
+          );
+          addToast('Info login baru disalin ke clipboard.', 'info');
+        }
+      } catch {
+        // Ignore clipboard errors
+      }
+      setResetPasswordUser(null);
+      setResetNewPassword('');
+      setShowResetPassword(false);
     }
   };
 
@@ -597,7 +640,9 @@ export const AdminSiswaUsersView: React.FC = () => {
                         value={autoParentUsername}
                         onChange={(e) => {
                           setUsernameEditedManually(true);
-                          setAutoParentUsername(e.target.value);
+                          setAutoParentUsername(
+                            e.target.value.replace(/^@+/, '').replace(/\s+/g, '').toLowerCase()
+                          );
                         }}
                         placeholder="Otomatis dari NIS"
                         className="isian-kontrol min-h-[38px] text-xs font-mono-tabular"
@@ -925,7 +970,11 @@ export const AdminSiswaUsersView: React.FC = () => {
                   autoCorrect="off"
                   spellCheck={false}
                   value={username}
-                  onChange={(e) => setUsername(e.target.value)}
+                  onChange={(e) =>
+                    setUsername(
+                      e.target.value.replace(/^@+/, '').replace(/\s+/g, '').toLowerCase()
+                    )
+                  }
                   placeholder="ibu_siti"
                   className="isian-kontrol min-h-[40px] text-xs"
                 />
@@ -1054,6 +1103,19 @@ export const AdminSiswaUsersView: React.FC = () => {
                                   className={`tbl polos kecil ${u.status_aktif ? '' : 'opacity-60'}`}
                                 >
                                   {u.status_aktif ? 'Aktif' : 'Nonaktif'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setResetPasswordUser(u);
+                                    setResetNewPassword('');
+                                    setShowResetPassword(false);
+                                  }}
+                                  aria-label={`Atur ulang password ${u.nama_lengkap}`}
+                                  title={`Atur ulang password ${u.nama_lengkap}`}
+                                  className="p-2 rounded-lg text-[#55665a] hover:text-[#0f4527] hover:bg-[#dcebd2]/70 cursor-pointer"
+                                >
+                                  <KeyRound className="w-4 h-4" />
                                 </button>
                                 {u.user_id !== currentUser?.user_id && (
                                   <button
@@ -1216,6 +1278,90 @@ export const AdminSiswaUsersView: React.FC = () => {
           </div>
         </div>
       )}
+      {/* Modal Reset Password Pengguna */}
+      {resetPasswordUser && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0b1f14]/55 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="judul-reset-password"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !resettingPassword) setResetPasswordUser(null);
+          }}
+        >
+          <form
+            onSubmit={handleResetUserPassword}
+            className="w-full max-w-md bg-[#fffdf7] rounded-[26px] border border-[#d9d5c0] p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="judul-reset-password" className="text-xl text-[#0f4527] inline-flex items-center gap-2">
+                <KeyRound className="w-5 h-5 text-[#176238]" />
+                <span>Atur ulang password</span>
+              </h2>
+              <button
+                type="button"
+                disabled={resettingPassword}
+                onClick={() => setResetPasswordUser(null)}
+                aria-label="Tutup dialog"
+                className="w-9 h-9 rounded-full flex items-center justify-center text-[#55665a] hover:bg-[#dcebd2] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-[#dcebd2]/45 border border-[#9ec48e] text-sm text-[#1d2b21] space-y-1">
+              <p className="font-bold text-[#0f4527] m-0">{resetPasswordUser.nama_lengkap}</p>
+              <p className="text-xs text-[#55665a] font-mono-tabular m-0">
+                Username: <strong>{resetPasswordUser.username}</strong> · Peran: {resetPasswordUser.role}
+              </p>
+            </div>
+
+            <label className="block">
+              <span className="block font-extrabold text-xs mb-1 text-[#1d2b21]">
+                Password baru (min. 6 karakter)
+              </span>
+              <div className="relative">
+                <input
+                  type={showResetPassword ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  value={resetNewPassword}
+                  onChange={(e) => setResetNewPassword(e.target.value)}
+                  placeholder="Masukkan password baru"
+                  className="isian-kontrol pr-11"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowResetPassword((v) => !v)}
+                  aria-label={showResetPassword ? 'Sembunyikan password' : 'Tampilkan password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-[#55665a] hover:text-[#0f4527] hover:bg-[#dcebd2]/50 cursor-pointer"
+                >
+                  {showResetPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={resettingPassword}
+                onClick={() => setResetPasswordUser(null)}
+                className="tbl polos"
+              >
+                Batal
+              </button>
+              <button type="submit" disabled={resettingPassword || saving} className="tbl">
+                {resettingPassword ? 'Menyimpan...' : 'Simpan Password Baru'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {showDapodikModal && (
         <DapodikImportModal onClose={() => setShowDapodikModal(false)} />
       )}

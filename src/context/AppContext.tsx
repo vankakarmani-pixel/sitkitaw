@@ -105,6 +105,7 @@ interface AppContextValue {
   triggerCelebration: (label?: string) => void;
   login: (username: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   setupAdmin: (payload: SetupAdminPayload) => Promise<{ ok: boolean; error?: string }>;
+  refreshSchoolInfo: () => Promise<void>;
   createUserByAdmin: (payload: CreateUserByAdminPayload) => Promise<{ ok: boolean; error?: string }>;
   deleteUserByAdmin: (userId: string) => Promise<{ ok: boolean; error?: string }>;
   deleteSiswaWithCleanup: (siswaId: string) => Promise<void>;
@@ -517,30 +518,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
+  const refreshSchoolInfo = useCallback(async () => {
+    try {
+      const infoRes = await fetch('/api/school-info');
+      const json = await safeJson(infoRes);
+      if (json?.ok && json.pengaturanSekolah) {
+        setSchoolInfo(json.pengaturanSekolah);
+        if (typeof json.adminClaimed === 'boolean') {
+          setAdminClaimed(json.adminClaimed);
+        }
+        if (typeof json.dbVersion === 'number') {
+          dbVersionRef.current = json.dbVersion;
+        }
+        if (json.syncStatus) {
+          setSyncStatus(json.syncStatus);
+          if (typeof json.syncStatus.syncedVersion === 'number') {
+            lastSyncedVersionRef.current = Math.max(
+              lastSyncedVersionRef.current,
+              json.syncStatus.syncedVersion
+            );
+          }
+        }
+      }
+    } catch {
+      // Fallback to existing metadata if offline or static host
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     const init = async () => {
-      try {
-        const infoRes = await fetch('/api/school-info');
-        const json = await safeJson(infoRes);
-        if (active && json?.ok && json.pengaturanSekolah) {
-          setSchoolInfo(json.pengaturanSekolah);
-          if (typeof json.adminClaimed === 'boolean') {
-            setAdminClaimed(json.adminClaimed);
-          }
-          if (typeof json.dbVersion === 'number') {
-            dbVersionRef.current = json.dbVersion;
-          }
-          if (json.syncStatus) {
-            setSyncStatus(json.syncStatus);
-            if (typeof json.syncStatus.syncedVersion === 'number') {
-              lastSyncedVersionRef.current = json.syncStatus.syncedVersion;
-            }
-          }
-        }
-      } catch {
-        // Fallback to seed metadata if offline or static host
-      }
+      await refreshSchoolInfo();
 
       const stored = readStoredAppSession();
       if (active && stored?.token) {
@@ -560,7 +568,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       active = false;
     };
-  }, [loadDbWithToken]);
+  }, [loadDbWithToken, refreshSchoolInfo]);
 
   // Real-time background sync watcher (polls lightweight /api/sync-status every 4s while visible)
   useEffect(() => {
@@ -652,12 +660,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const login = useCallback(
     async (username: string, password: string): Promise<{ ok: boolean; error?: string }> => {
       try {
+        const cleanUsername = username.trim().replace(/^@+/, '').toLowerCase();
+        const cleanPassword = password.replace(/[\r\n]+/g, '');
         const res = await fetch('/api/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, password }),
+          body: JSON.stringify({ username: cleanUsername, password: cleanPassword }),
         });
         const data = await safeJson(res);
+        if (typeof data?.adminClaimed === 'boolean') {
+          setAdminClaimed(data.adminClaimed);
+        }
         if (!res.ok || !data?.ok) {
           return {
             ok: false,
@@ -695,14 +708,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const setupAdmin = useCallback(
     async (payload: SetupAdminPayload): Promise<{ ok: boolean; error?: string }> => {
       try {
+        const cleanPayload: SetupAdminPayload = {
+          ...payload,
+          username: payload.username.trim().replace(/^@+/, '').toLowerCase(),
+          password: payload.password.replace(/[\r\n]+/g, ''),
+          nama_lengkap: payload.nama_lengkap.trim(),
+          no_hp: payload.no_hp?.trim() || '',
+        };
         const res = await fetch('/api/setup-admin', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(cleanPayload),
         });
         const data = await safeJson(res);
         if (!res.ok || !data?.ok) {
-          if (res.status === 403) setAdminClaimed(true);
+          if (typeof data?.adminClaimed === 'boolean') {
+            setAdminClaimed(data.adminClaimed);
+          } else if (res.status === 403) {
+            setAdminClaimed(true);
+          }
           return {
             ok: false,
             error:
@@ -1339,6 +1363,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         triggerCelebration,
         login,
         setupAdmin,
+        refreshSchoolInfo,
         createUserByAdmin,
         deleteUserByAdmin,
         deleteSiswaWithCleanup,
